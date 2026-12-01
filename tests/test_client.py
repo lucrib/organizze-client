@@ -5,20 +5,103 @@ import pytest
 
 from organizze_client import OrganizzeClient, OrganizzeError
 
+BASE = 'https://api.organizze.com.br/rest/v2/'
 
-def make_client():
+
+def fake_response(status=200, body=None, links=None):
+    r = mock.Mock()
+    r.status_code = status
+    r.ok = 200 <= status < 400
+    r.content = b'' if body is None else b'x'
+    r.json.return_value = body
+    r.links = links or {}
+    r.text = str(body)
+    return r
+
+
+@pytest.fixture
+def client():
     c = OrganizzeClient('me@example.com', 'token')
-    resp = mock.Mock(ok=True, content=b'{}', status_code=200)
-    resp.json.return_value = {'ok': True}
-    c.session.request = mock.Mock(return_value=resp)
+    c.session.request = mock.Mock(return_value=fake_response(body={'ok': True}))
     return c
 
 
-def call_args(c):
+def last_call(c):
     args, kwargs = c.session.request.call_args
-    return args[0], args[1], kwargs
+    return args[0], args[1][len(BASE):], kwargs
 
 
+# ----------------------------------------------------------------- contract
+# Every operation of the official spec (developers.organizze.com.br, v2.0.0):
+# (operationId, client call, HTTP method, path)
+OPERATIONS = [
+    ('listAccounts', lambda c: c.list_accounts(), 'GET', 'accounts'),
+    ('createAccount', lambda c: c.create_account('Itaú'), 'POST', 'accounts'),
+    ('getAccount', lambda c: c.get_account(1), 'GET', 'accounts/1'),
+    ('updateAccount', lambda c: c.update_account(1, name='X'), 'PUT', 'accounts/1'),
+    ('deleteAccount', lambda c: c.delete_account(1), 'DELETE', 'accounts/1'),
+    ('archiveAccount', lambda c: c.archive_account(1), 'PUT', 'accounts/1/archive'),
+    ('unarchiveAccount', lambda c: c.unarchive_account(1), 'PUT', 'accounts/1/unarchive'),
+    ('listCreditCards', lambda c: c.list_credit_cards(), 'GET', 'credit_cards'),
+    ('createCreditCard', lambda c: c.create_credit_card('Visa', 7, 30), 'POST', 'credit_cards'),
+    ('getCreditCard', lambda c: c.get_credit_card(2), 'GET', 'credit_cards/2'),
+    ('updateCreditCard', lambda c: c.update_credit_card(2, name='V'), 'PUT', 'credit_cards/2'),
+    ('deleteCreditCard', lambda c: c.delete_credit_card(2), 'DELETE', 'credit_cards/2'),
+    ('archiveCreditCard', lambda c: c.archive_credit_card(2), 'PUT', 'credit_cards/2/archive'),
+    ('unarchiveCreditCard', lambda c: c.unarchive_credit_card(2), 'PUT', 'credit_cards/2/unarchive'),
+    ('listInvoices', lambda c: c.list_invoices(2), 'GET', 'credit_cards/2/invoices'),
+    ('getInvoice', lambda c: c.get_invoice(2, 3), 'GET', 'credit_cards/2/invoices/3'),
+    ('listInvoicePayments', lambda c: c.list_invoice_payments(2, 3), 'GET',
+     'credit_cards/2/invoices/3/payments'),
+    ('createInvoicePayment', lambda c: c.create_invoice_payment(2, 3, 100), 'POST',
+     'credit_cards/2/invoices/3/payments'),
+    ('listTransactions', lambda c: c.list_transactions(page=1), 'GET', 'transactions'),
+    ('createTransaction', lambda c: c.create_transaction('X', '2026-12-01', -1), 'POST', 'transactions'),
+    ('getTransaction', lambda c: c.get_transaction(4), 'GET', 'transactions/4'),
+    ('updateTransaction', lambda c: c.update_transaction(4, paid=True), 'PUT', 'transactions/4'),
+    ('deleteTransaction', lambda c: c.delete_transaction(4), 'DELETE', 'transactions/4'),
+    ('listOccurrences', lambda c: c.list_occurrences(4, page=1), 'GET', 'transactions/4/occurrences'),
+    ('listTransfers', lambda c: c.list_transfers(page=1), 'GET', 'transfers'),
+    ('createTransfer', lambda c: c.create_transfer(1, 2, 100, '2026-12-01'), 'POST', 'transfers'),
+    ('getTransfer', lambda c: c.get_transfer(5), 'GET', 'transfers/5'),
+    ('updateTransfer', lambda c: c.update_transfer(5, notes='n'), 'PUT', 'transfers/5'),
+    ('deleteTransfer', lambda c: c.delete_transfer(5), 'DELETE', 'transfers/5'),
+    ('listCategories', lambda c: c.list_categories(), 'GET', 'categories'),
+    ('createCategory', lambda c: c.create_category('SEO'), 'POST', 'categories'),
+    ('listCategoryColors', lambda c: c.list_category_colors(), 'GET', 'categories/colors'),
+    ('getCategory', lambda c: c.get_category(6), 'GET', 'categories/6'),
+    ('updateCategory', lambda c: c.update_category(6, name='M'), 'PUT', 'categories/6'),
+    ('deleteCategory', lambda c: c.delete_category(6), 'DELETE', 'categories/6'),
+    ('listBudgets', lambda c: c.list_budgets(), 'GET', 'budgets'),
+    ('listBudgetsByYear', lambda c: c.list_budgets_by_year(2026), 'GET', 'budgets/2026'),
+    ('listBudgetsByMonth', lambda c: c.list_budgets_by_month(2026, 8), 'GET', 'budgets/2026/08'),
+    ('getBalances', lambda c: c.get_balances(), 'GET', 'balances'),
+    ('listAccountConnections', lambda c: c.list_account_connections(), 'GET', 'account_connections'),
+    ('createAccountConnection', lambda c: c.create_account_connection('p1'), 'POST', 'account_connections'),
+    ('updateAccountConnection', lambda c: c.update_account_connection(7, pluggy_item_id='i'), 'PUT',
+     'account_connections/7'),
+    ('deleteAccountConnection', lambda c: c.delete_account_connection(7), 'DELETE', 'account_connections/7'),
+    ('listInstitutions', lambda c: c.list_institutions(), 'GET', 'institutions'),
+    ('listUsers', lambda c: c.list_users(), 'GET', 'users'),
+    ('getUser', lambda c: c.get_user(8), 'GET', 'users/8'),
+    ('listEntities', lambda c: c.list_entities(), 'GET', 'entities'),
+    ('getEntity', lambda c: c.get_entity(9), 'GET', 'entities/9'),
+    ('getStatus', lambda c: c.get_status(), 'GET', 'status'),
+]
+
+
+def test_every_spec_operation_is_covered():
+    assert len(OPERATIONS) == 49
+    assert len({op[0] for op in OPERATIONS}) == 49
+
+
+@pytest.mark.parametrize('operation_id,call,method,path', OPERATIONS, ids=[o[0] for o in OPERATIONS])
+def test_operation_hits_spec_route(client, operation_id, call, method, path):
+    assert call(client) == {'ok': True}
+    assert last_call(client)[:2] == (method, path)
+
+
+# -------------------------------------------------------------------- setup
 def test_requires_credentials():
     with pytest.raises(ValueError):
         OrganizzeClient('', 'x')
@@ -26,11 +109,12 @@ def test_requires_credentials():
         OrganizzeClient('x', '')
 
 
-def test_user_agent_and_auth():
-    c = OrganizzeClient('me@example.com', 'token')
-    assert 'me@example.com' in c.session.headers['User-Agent']
+def test_auth_user_agent_and_repr():
+    c = OrganizzeClient('me@example.com', 'secret')
     assert c.session.auth.username == 'me@example.com'
-    c2 = OrganizzeClient('me@example.com', 'token', user_agent='App (x@y.z)')
+    assert 'me@example.com' in c.session.headers['User-Agent']
+    assert 'secret' not in repr(c)
+    c2 = OrganizzeClient('me@example.com', 'secret', user_agent='App (x@y.z)')
     assert c2.session.headers['User-Agent'] == 'App (x@y.z)'
 
 
@@ -40,82 +124,170 @@ def test_from_env(monkeypatch):
     assert OrganizzeClient.from_env().email == 'a@b.c'
 
 
-def test_legacy_methods_keep_signature():
-    c = make_client()
-    c.get_credit_card_invoice(10, 20)
-    method, url, _ = call_args(c)
-    assert method == 'GET'
-    assert url.endswith('/rest/v2/credit_cards/10/invoices/20/')
-    c.get_transactions()
-    assert call_args(c)[2]['params'] is None
+def test_custom_base_url(client):
+    client.base_url = 'http://localhost:8000/rest/v2/'
+    client.list_accounts()
+    assert client.session.request.call_args.args[1] == 'http://localhost:8000/rest/v2/accounts'
 
 
-def test_transactions_filters_and_dates():
-    c = make_client()
-    c.get_transactions(datetime.date(2026, 11, 1), '2026-11-30', account_id=7)
-    _, url, kw = call_args(c)
-    assert url.endswith('/transactions/')
-    assert kw['params'] == {'start_date': '2026-11-01', 'end_date': '2026-11-30', 'account_id': 7}
+# ------------------------------------------------------------- parameters
+def test_none_values_are_dropped_and_dates_formatted(client):
+    client.list_transactions(datetime.date(2026, 11, 1), '2026-11-30', account_id=7, page=2)
+    params = last_call(client)[2]['params']
+    assert params == {'start_date': '2026-11-01', 'end_date': '2026-11-30', 'account_id': 7, 'page': 2}
+    client.list_invoices(2)
+    assert last_call(client)[2]['params'] is None
 
 
-def test_create_installments_and_tags():
-    c = make_client()
-    c.create_transaction('X', '2026-11-14', -6758, credit_card_id=1, installments=2, tags=['a'])
-    method, _, kw = call_args(c)
-    assert method == 'POST'
-    body = kw['json']
+def test_create_transaction_installments_and_tags(client):
+    client.create_transaction('Shoes', '2026-11-14', -6758, credit_card_id=1, installments=2,
+                              tags=['a', {'name': 'b'}])
+    body = last_call(client)[2]['json']
     assert body['installments_attributes'] == {'periodicity': 'monthly', 'total': 2}
-    assert body['tags'] == [{'name': 'a'}]
-    assert 'account_id' not in body  # None values are dropped
+    assert body['tags'] == [{'name': 'a'}, {'name': 'b'}]
+    assert 'account_id' not in body
 
 
-def test_create_recurring():
-    c = make_client()
-    c.create_transaction('Gym', '2026-11-27', -11990, recurrence=True, periodicity='yearly')
-    assert call_args(c)[2]['json']['recurrence_attributes'] == {'periodicity': 'yearly'}
+def test_create_transaction_recurrence_and_validation(client):
+    client.create_transaction('Gym', '2026-11-27', -11990, recurrence=True, periodicity='yearly')
+    assert last_call(client)[2]['json']['recurrence_attributes'] == {'periodicity': 'yearly'}
+    with pytest.raises(ValueError):
+        client.create_transaction('X', '2026-11-27', -1, installments=2, recurrence=True)
+    with pytest.raises(ValueError):
+        client.create_transaction('X', '2026-11-27', -1, recurrence=True, periodicity='daily')
 
 
-def test_update_and_delete_series_flags():
-    c = make_client()
-    c.update_transaction(5, amount_cents=-100, update_future=True)
-    method, url, kw = call_args(c)
-    assert (method, kw['json']) == ('PUT', {'amount_cents': -100, 'update_future': True})
-    c.delete_transaction(5, update_all=True)
-    method, url, kw = call_args(c)
-    assert (method, kw['json']) == ('DELETE', {'update_all': True})
-    c.delete_transaction(5)
-    assert call_args(c)[2]['json'] is None
+def test_update_and_delete_series_scope(client):
+    client.update_transaction(5, amount_cents=-100, update_future=True)
+    assert last_call(client)[2]['json'] == {'amount_cents': -100, 'update_future': True}
+    client.delete_transaction(5, update_all=True)
+    assert last_call(client)[2]['json'] == {'update_all': True}
+    client.delete_transaction(5)
+    assert last_call(client)[2]['json'] is None
 
 
-def test_budgets_paths():
-    c = make_client()
-    c.get_budgets(2026, 8)
-    assert call_args(c)[1].endswith('/budgets/2026/08')
-    c.get_budgets(2026)
-    assert call_args(c)[1].endswith('/budgets/2026')
+def test_transfer_direction(client):
+    client.create_transfer(debit_account_id=1, credit_account_id=2, amount_cents=1000, date='2026-12-01')
+    body = last_call(client)[2]['json']
+    assert (body['debit_account_id'], body['credit_account_id']) == (1, 2)
 
 
-def test_category_delete_replacement():
-    c = make_client()
-    c.delete_category(3, replacement_id=9)
-    assert call_args(c)[2]['json'] == {'replacement_id': 9}
+def test_delete_category_replacement_goes_in_query(client):
+    client.delete_category(3, replacement_id=9)
+    _, _, kw = last_call(client)
+    assert kw['params'] == {'replacement_id': 9} and kw['json'] is None
 
 
-def test_transfer_body():
-    c = make_client()
-    c.create_transfer(1, 2, 1000, '2026-11-01', paid=True)
-    _, url, kw = call_args(c)
-    assert url.endswith('/transfers/')
-    assert kw['json']['credit_account_id'] == 1 and kw['json']['amount_cents'] == 1000
+def test_archive_sends_empty_body(client):
+    client.archive_account(1)
+    assert last_call(client)[2]['json'] == {}
 
 
-def test_error_raises_organizze_error():
-    c = make_client()
-    resp = mock.Mock(ok=False, status_code=422, text='bad')
-    resp.json.return_value = {'errors': {'name': ['não pode estar em branco']}}
-    c.session.request.return_value = resp
+def test_invoice_payment_body(client):
+    client.create_invoice_payment(2, 3, 1716487, date='2026-12-07', account_id=10)
+    assert last_call(client)[2]['json'] == {'amount_cents': 1716487, 'date': '2026-12-07', 'account_id': 10}
+
+
+def test_balances_periodicity(client):
+    client.get_balances('2026-01-01', '2026-12-31', periodicity='monthly')
+    assert last_call(client)[2]['params']['periodicity'] == 'monthly'
+    with pytest.raises(ValueError):
+        client.get_balances(periodicity='hourly')
+
+
+def test_account_connection_wraps_body(client):
+    client.create_account_connection('acc', organizze_account_id=1)
+    assert last_call(client)[2]['json'] == {
+        'account_connection': {'pluggy_account_id': 'acc', 'organizze_account_id': 1}}
+    client.update_account_connection(7, disconnected_at=None)
+    assert last_call(client)[2]['json'] == {'account_connection': {'disconnected_at': None}}
+
+
+def test_status_with_key_skips_auth(client):
+    client.get_status(key='shared')
+    _, path, kw = last_call(client)
+    assert kw['params'] == {'key': 'shared'} and kw['auth'] is None
+
+
+def test_institutions_conditional_request(client):
+    client.session.request.return_value = fake_response(status=304)
+    assert client.list_institutions(etag='"abc"') is None
+    assert last_call(client)[2]['headers'] == {'If-None-Match': '"abc"'}
+
+
+def test_find_invoice(client):
+    client.session.request.return_value = fake_response(body=[
+        {'id': 1, 'date': '2026-11-07'}, {'id': 2, 'date': '2026-12-07'}])
+    assert client.find_invoice(9, datetime.date(2026, 12, 7))['id'] == 2
+    assert last_call(client)[2]['params'] == {'start_date': '2026-01-01', 'end_date': '2026-12-31'}
+    assert client.find_invoice(9, '2026-01-07') is None
+
+
+# --------------------------------------------------------------- pagination
+# The real API always sends rel="next" (even after the last page) and builds a
+# malformed URL when there is a query string, e.g.
+# transfers?start_date=2026-11-01&end_date=2026-11-30?end_date=...&page=2
+BROKEN_NEXT = {'next': {'url': BASE + 'transfers?start_date=x?start_date=x&page=2'}}
+
+
+def test_pagination_requests_pages_until_empty(client):
+    client.session.request.side_effect = [
+        fake_response(body=[{'id': 1}], links=BROKEN_NEXT),
+        fake_response(body=[{'id': 2}], links=BROKEN_NEXT),
+        fake_response(body=[], links=BROKEN_NEXT),
+    ]
+    assert client.list_transactions('2026-11-01') == [{'id': 1}, {'id': 2}]
+    calls = client.session.request.call_args_list
+    assert [c.kwargs['params']['page'] for c in calls] == [1, 2, 3]
+    assert all(c.args[1] == BASE + 'transactions' for c in calls)  # never the broken link
+    assert all(c.kwargs['params']['start_date'] == '2026-11-01' for c in calls)
+
+
+def test_pagination_stops_without_next_link(client):
+    client.session.request.return_value = fake_response(body=[{'id': 1}])
+    assert client.list_occurrences(4) == [{'id': 1}]
+    assert client.session.request.call_count == 1
+
+
+def test_pagination_stops_when_page_repeats(client):
+    client.session.request.return_value = fake_response(body=[{'id': 1}], links=BROKEN_NEXT)
+    assert client.list_transfers() == [{'id': 1}]
+    assert client.session.request.call_count == 2
+
+
+def test_pagination_has_a_safety_cap(client):
+    client.MAX_PAGES = 3
+    client.session.request.side_effect = [
+        fake_response(body=[{'id': n}], links=BROKEN_NEXT) for n in range(3)]
+    with pytest.raises(OrganizzeError, match='exceeded 3 pages'):
+        client.list_transactions()
+
+
+def test_single_page_when_page_given(client):
+    client.session.request.return_value = fake_response(body=[{'id': 1}], links={'next': {'url': 'x'}})
+    assert client.list_transfers(page=1) == [{'id': 1}]
+    assert client.session.request.call_count == 1
+
+
+# ------------------------------------------------------------------- errors
+@pytest.mark.parametrize('status,body,errors', [
+    (401, {'error': 'Não autorizado'}, {}),
+    (403, {'error': 'Esta API Key é somente leitura'}, {}),
+    (404, {'error': 'registro não encontrado'}, {}),
+    (422, {'errors': {'name': ['não pode estar em branco']}}, {'name': ['não pode estar em branco']}),
+])
+def test_errors_raise_organizze_error(client, status, body, errors):
+    client.session.request.return_value = fake_response(status=status, body=body)
     with pytest.raises(OrganizzeError) as e:
-        c.create_account('')
-    assert e.value.status_code == 422
-    assert e.value.errors == {'name': ['não pode estar em branco']}
-    assert isinstance(e.value, Exception)  # legacy `except Exception` still works
+        client.create_account('')
+    assert e.value.status_code == status
+    assert e.value.errors == errors
+
+
+def test_error_without_json_body(client):
+    r = fake_response(status=500)
+    r.json.side_effect = ValueError
+    r.text = 'boom'
+    client.session.request.return_value = r
+    with pytest.raises(OrganizzeError, match='500: boom'):
+        client.list_accounts()
