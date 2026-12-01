@@ -6,12 +6,20 @@ Conventions of the API:
 
 * HTTP Basic auth: account email + API key. A ``User-Agent`` is mandatory.
 * Money is always in integer cents (``amount_cents``). Expenses are negative.
-* Dates are ``YYYY-MM-DD`` strings (``datetime.date`` objects are accepted too).
-* Lists of transactions, transfers and occurrences are paginated through the
-  ``Link`` header. Without ``page`` the client follows every page.
+* Dates are ``YYYY-MM-DD`` strings. ``datetime.date`` objects are accepted too, and
+  ``datetime.datetime`` objects are sent in ISO 8601 (for date-time fields).
+* Lists of transactions, transfers and occurrences are paginated. Without ``page`` the
+  client fetches every page by number (``page=1, 2, ...``) until an empty one. The API's
+  ``Link`` header is deliberately not followed: it always announces a next page and its
+  URL is malformed when the request has a query string.
+* Request bodies: optional arguments declared by a method are omitted when ``None``;
+  values passed through ``**fields`` are sent as given, so ``field=None`` sends JSON
+  ``null`` and clears the field.
 * Read-only API keys get ``403`` on any write.
 """
 import datetime
+import email.utils
+import itertools
 import os
 from urllib.parse import urljoin
 
@@ -38,14 +46,39 @@ class OrganizzeError(Exception):
 
 
 def _fmt(value):
-    if isinstance(value, (datetime.date, datetime.datetime)):
+    """Serializes dates recursively: ``date`` -> ``YYYY-MM-DD``, ``datetime`` -> ISO 8601."""
+    if isinstance(value, datetime.datetime):
+        return value.isoformat()
+    if isinstance(value, datetime.date):
         return value.strftime('%Y-%m-%d')
+    if isinstance(value, dict):
+        return {k: _fmt(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_fmt(v) for v in value]
     return value
 
 
 def _clean(data):
-    """Drops ``None`` values and formats dates (top level only)."""
+    """Drops ``None`` values and serializes dates."""
     return {k: _fmt(v) for k, v in data.items() if v is not None}
+
+
+def _body(optional=None, fields=None):
+    """Request body: ``optional`` keys are dropped when ``None``; ``fields`` are kept as given."""
+    body = _clean(optional or {})
+    body.update(_fmt(fields or {}))
+    return body
+
+
+def _http_date(value):
+    """Formats ``If-Modified-Since`` values as an HTTP-date (naive datetimes are UTC)."""
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=datetime.timezone.utc)
+        return email.utils.format_datetime(value.astimezone(datetime.timezone.utc), usegmt=True)
+    if isinstance(value, datetime.date):
+        return _http_date(datetime.datetime(value.year, value.month, value.day))
+    return value
 
 
 def _tags(tags):
@@ -58,7 +91,7 @@ def _series(installments, recurrence, periodicity):
     data = {}
     if installments and recurrence:
         raise ValueError('Use either installments or recurrence, not both.')
-    if periodicity not in PERIODICITIES:
+    if (installments or recurrence) and periodicity not in PERIODICITIES:
         raise ValueError(f'periodicity must be one of {PERIODICITIES}.')
     if installments:
         data['installments_attributes'] = {'periodicity': periodicity, 'total': installments}
@@ -102,12 +135,19 @@ class OrganizzeClient:
         return urljoin(self.base_url, path.lstrip('/'))
 
     def _send(self, method, url, params=None, json=None, headers=None, auth=True):
-        kwargs = dict(params=_clean(params) or None if params else None,
-                      json=_clean(json) if json is not None else None,
-                      headers=headers, timeout=self.timeout)
-        if not auth:
-            kwargs['auth'] = None
-        r = self.session.request(method, url, **kwargs)
+        """Sends a request. ``json`` must already be serialized (see ``_body``).
+
+        With ``auth=False`` the request goes through a plain ``requests`` call, so the
+        session's Basic credentials are never attached (a request-level ``auth=None``
+        would fall back to ``session.auth``).
+        """
+        kwargs = dict(params=(_clean(params) or None) if params else None, json=json,
+                      timeout=self.timeout)
+        if auth:
+            r = self.session.request(method, url, headers=headers, **kwargs)
+        else:
+            r = requests.request(method, url, headers={**self.session.headers, **(headers or {})},
+                                 **kwargs)
         if r.ok or r.status_code == 304:
             return r
         try:
@@ -140,17 +180,17 @@ class OrganizzeClient:
             params['page'] = page
             return self._request('GET', path, params=params)
         items, previous = [], None
-        for number in range(1, self.MAX_PAGES + 1):
+        for number in itertools.count(1):
             r = self._send('GET', self.url_for(path), params=dict(params, page=number))
-            batch = r.json() or []
+            batch = (r.json() if r.content else None) or []
             if not batch or batch == previous:
                 break
+            if number > self.MAX_PAGES:
+                raise OrganizzeError(f'Pagination of {path} exceeded {self.MAX_PAGES} pages.')
             items.extend(batch)
             if 'next' not in r.links:
                 break
             previous = batch
-        else:
-            raise OrganizzeError(f'Pagination of {path} exceeded {self.MAX_PAGES} pages.')
         return items
 
     def _get(self, path, params=None):
@@ -175,12 +215,12 @@ class OrganizzeClient:
     def create_account(self, name, type='checking', description=None, institution_id=None,
                        institution_name=None, **fields):
         """``type``: ``checking``, ``savings``, ``other`` or ``credit_card``."""
-        return self._post('accounts', dict(name=name, type=type, description=description,
-                                           institution_id=institution_id,
-                                           institution_name=institution_name, **fields))
+        return self._post('accounts', _body(dict(name=name, type=type, description=description,
+                                                 institution_id=institution_id,
+                                                 institution_name=institution_name), fields))
 
     def update_account(self, account_id, **fields):
-        return self._put(f'accounts/{account_id}', fields)
+        return self._put(f'accounts/{account_id}', _body(fields=fields))
 
     def delete_account(self, account_id):
         return self._delete(f'accounts/{account_id}')
@@ -200,14 +240,15 @@ class OrganizzeClient:
 
     def create_credit_card(self, name, due_day, closing_day, limit_cents=None, card_network=None,
                            **fields):
-        return self._post('credit_cards', dict(name=name, due_day=due_day, closing_day=closing_day,
-                                               limit_cents=limit_cents, card_network=card_network,
-                                               **fields))
+        return self._post('credit_cards', _body(dict(name=name, due_day=due_day,
+                                                     closing_day=closing_day,
+                                                     limit_cents=limit_cents,
+                                                     card_network=card_network), fields))
 
     def update_credit_card(self, credit_card_id, update_invoices_since=None, **fields):
         """``update_invoices_since``: date from which invoices follow new due/closing days."""
-        fields['update_invoices_since'] = update_invoices_since
-        return self._put(f'credit_cards/{credit_card_id}', fields)
+        return self._put(f'credit_cards/{credit_card_id}',
+                         _body(dict(update_invoices_since=update_invoices_since), fields))
 
     def delete_credit_card(self, credit_card_id):
         return self._delete(f'credit_cards/{credit_card_id}')
@@ -243,9 +284,9 @@ class OrganizzeClient:
                                billing_date=None):
         """Registers a payment. ``account_id`` is the source account (hidden account if omitted)."""
         return self._post(f'credit_cards/{credit_card_id}/invoices/{invoice_id}/payments',
-                          dict(amount_cents=amount_cents, date=date, account_id=account_id,
-                               description=description, category_id=category_id, notes=notes,
-                               billing_date=billing_date))
+                          _body(dict(amount_cents=amount_cents, date=date, account_id=account_id,
+                                     description=description, category_id=category_id,
+                                     notes=notes, billing_date=billing_date)))
 
     # ========================================================== transactions
     def list_transactions(self, start_date=None, end_date=None, account_id=None, page=None):
@@ -267,19 +308,23 @@ class OrganizzeClient:
         * ``recurrence=True``: an infinite (recurring) series.
         * ``tags``: names (``['trip']``) or dicts (``[{'name': 'trip'}]``).
         """
-        data = dict(description=description, date=date, amount_cents=amount_cents,
-                    category_id=category_id, account_id=account_id, credit_card_id=credit_card_id,
-                    credit_card_invoice_id=credit_card_invoice_id, paid=paid, notes=notes,
-                    tags=_tags(tags), **fields)
+        data = _body(dict(description=description, date=date, amount_cents=amount_cents,
+                          category_id=category_id, account_id=account_id,
+                          credit_card_id=credit_card_id,
+                          credit_card_invoice_id=credit_card_invoice_id, paid=paid, notes=notes,
+                          tags=_tags(tags)), fields)
         data.update(_series(installments, recurrence, periodicity))
         return self._post('transactions', data)
 
     def update_transaction(self, transaction_id, update_future=None, update_all=None, **fields):
-        """``update_future``/``update_all`` choose the scope on recurring/installment series."""
-        if 'tags' in fields:
+        """``update_future``/``update_all`` choose the scope on recurring/installment series.
+
+        ``field=None`` clears the field (sent as JSON ``null``).
+        """
+        if fields.get('tags') is not None:
             fields['tags'] = _tags(fields['tags'])
-        fields.update(update_future=update_future, update_all=update_all)
-        return self._put(f'transactions/{transaction_id}', fields)
+        return self._put(f'transactions/{transaction_id}',
+                         _body(dict(update_future=update_future, update_all=update_all), fields))
 
     def delete_transaction(self, transaction_id, update_future=None, update_all=None):
         data = _clean(dict(update_future=update_future, update_all=update_all)) or None
@@ -298,21 +343,26 @@ class OrganizzeClient:
     def get_transfer(self, transfer_id):
         return self._get(f'transfers/{transfer_id}')
 
-    def create_transfer(self, debit_account_id, credit_account_id, amount_cents, date,
+    def create_transfer(self, *, debit_account_id, credit_account_id, amount_cents, date,
                         description=None, paid=None, category_id=None, notes=None, tags=None,
                         installments=None, recurrence=False, periodicity='monthly', **fields):
-        """Moves money from ``debit_account_id`` (source) to ``credit_account_id`` (destination)."""
-        data = dict(debit_account_id=debit_account_id, credit_account_id=credit_account_id,
-                    amount_cents=amount_cents, date=date, description=description, paid=paid,
-                    category_id=category_id, notes=notes, tags=_tags(tags), **fields)
+        """Moves money from ``debit_account_id`` (source) to ``credit_account_id`` (destination).
+
+        Arguments are keyword-only so the direction is always explicit (older versions
+        of this client took the accounts positionally in the opposite order).
+        """
+        data = _body(dict(debit_account_id=debit_account_id, credit_account_id=credit_account_id,
+                          amount_cents=amount_cents, date=date, description=description,
+                          paid=paid, category_id=category_id, notes=notes, tags=_tags(tags)),
+                     fields)
         data.update(_series(installments, recurrence, periodicity))
         return self._post('transfers', data)
 
     def update_transfer(self, transfer_id, update_future=None, update_all=None, **fields):
-        if 'tags' in fields:
+        if fields.get('tags') is not None:
             fields['tags'] = _tags(fields['tags'])
-        fields.update(update_future=update_future, update_all=update_all)
-        return self._put(f'transfers/{transfer_id}', fields)
+        return self._put(f'transfers/{transfer_id}',
+                         _body(dict(update_future=update_future, update_all=update_all), fields))
 
     def delete_transfer(self, transfer_id):
         return self._delete(f'transfers/{transfer_id}')
@@ -328,11 +378,12 @@ class OrganizzeClient:
         return self._get(f'categories/{category_id}')
 
     def create_category(self, name, color=None, parent_id=None, group_id=None):
-        return self._post('categories', dict(name=name, color=color, parent_id=parent_id,
-                                             group_id=group_id))
+        return self._post('categories', _body(dict(name=name, color=color, parent_id=parent_id,
+                                                   group_id=group_id)))
 
     def update_category(self, category_id, **fields):
-        return self._put(f'categories/{category_id}', fields)
+        """``parent_id=None`` moves a subcategory to the top level."""
+        return self._put(f'categories/{category_id}', _body(fields=fields))
 
     def delete_category(self, category_id, replacement_id=None):
         """Transactions move to ``replacement_id`` (or to the default category)."""
@@ -364,14 +415,15 @@ class OrganizzeClient:
 
     def create_account_connection(self, pluggy_account_id, pluggy_item_id=None,
                                   organizze_account_id=None, organizze_credit_card_id=None):
-        return self._post('account_connections', {'account_connection': _clean(dict(
+        return self._post('account_connections', {'account_connection': _body(dict(
             pluggy_account_id=pluggy_account_id, pluggy_item_id=pluggy_item_id,
             organizze_account_id=organizze_account_id,
             organizze_credit_card_id=organizze_credit_card_id))})
 
     def update_account_connection(self, connection_id, **fields):
-        """Accepts the connection fields plus ``disconnected_at``."""
-        return self._put(f'account_connections/{connection_id}', {'account_connection': fields})
+        """Accepts the connection fields plus ``disconnected_at`` (``datetime`` or ``None``)."""
+        return self._put(f'account_connections/{connection_id}',
+                         {'account_connection': _body(fields=fields)})
 
     def delete_account_connection(self, connection_id):
         """Soft-disconnects a bank connection."""
@@ -379,12 +431,15 @@ class OrganizzeClient:
 
     # ========================================================== institutions
     def list_institutions(self, etag=None, if_modified_since=None):
-        """Supported institutions. With ``etag``/``if_modified_since``, ``None`` means not modified (304)."""
+        """Supported institutions. Returns ``None`` when not modified (304).
+
+        ``if_modified_since``: a ``datetime``/``date`` (naive means UTC) or an HTTP-date string.
+        """
         headers = {}
         if etag:
             headers['If-None-Match'] = etag
         if if_modified_since:
-            headers['If-Modified-Since'] = if_modified_since
+            headers['If-Modified-Since'] = _http_date(if_modified_since)
         return self._request('GET', 'institutions', headers=headers or None)
 
     # ================================================================= users

@@ -2,6 +2,7 @@ import datetime
 from unittest import mock
 
 import pytest
+import requests
 
 from organizze_client import OrganizzeClient, OrganizzeError
 
@@ -62,7 +63,8 @@ OPERATIONS = [
     ('deleteTransaction', lambda c: c.delete_transaction(4), 'DELETE', 'transactions/4'),
     ('listOccurrences', lambda c: c.list_occurrences(4, page=1), 'GET', 'transactions/4/occurrences'),
     ('listTransfers', lambda c: c.list_transfers(page=1), 'GET', 'transfers'),
-    ('createTransfer', lambda c: c.create_transfer(1, 2, 100, '2026-12-01'), 'POST', 'transfers'),
+    ('createTransfer', lambda c: c.create_transfer(debit_account_id=1, credit_account_id=2, amount_cents=100,
+                                                   date='2026-12-01'), 'POST', 'transfers'),
     ('getTransfer', lambda c: c.get_transfer(5), 'GET', 'transfers/5'),
     ('updateTransfer', lambda c: c.update_transfer(5, notes='n'), 'PUT', 'transfers/5'),
     ('deleteTransfer', lambda c: c.delete_transfer(5), 'DELETE', 'transfers/5'),
@@ -172,6 +174,12 @@ def test_transfer_direction(client):
     assert (body['debit_account_id'], body['credit_account_id']) == (1, 2)
 
 
+def test_transfer_rejects_positional_accounts(client):
+    # older versions took (credit, debit) positionally: fail loudly instead of reversing money
+    with pytest.raises(TypeError):
+        client.create_transfer(1, 2, 1000, '2026-12-01')
+
+
 def test_delete_category_replacement_goes_in_query(client):
     client.delete_category(3, replacement_id=9)
     _, _, kw = last_call(client)
@@ -203,10 +211,33 @@ def test_account_connection_wraps_body(client):
     assert last_call(client)[2]['json'] == {'account_connection': {'disconnected_at': None}}
 
 
-def test_status_with_key_skips_auth(client):
-    client.get_status(key='shared')
-    _, path, kw = last_call(client)
-    assert kw['params'] == {'key': 'shared'} and kw['auth'] is None
+def sent_requests(c, call):
+    """Runs ``call`` through the real requests machinery and returns the prepared requests."""
+    sent = []
+
+    def send(adapter, request, **kwargs):
+        sent.append(request)
+        r = requests.Response()
+        r.status_code, r._content, r.url = 200, b'{}', request.url
+        return r
+
+    with mock.patch.object(requests.adapters.HTTPAdapter, 'send', send):
+        call(c)
+    return sent
+
+
+def test_status_with_key_sends_no_credentials():
+    c = OrganizzeClient('me@example.com', 'secret')
+    (req,) = sent_requests(c, lambda c: c.get_status(key='shared'))
+    assert 'Authorization' not in req.headers
+    assert req.headers['User-Agent'] == c.user_agent
+    assert req.url.endswith('/status?key=shared')
+
+
+def test_regular_calls_send_credentials():
+    c = OrganizzeClient('me@example.com', 'secret')
+    (req,) = sent_requests(c, lambda c: c.get_status())
+    assert req.headers['Authorization'].startswith('Basic ')
 
 
 def test_institutions_conditional_request(client):
@@ -258,9 +289,22 @@ def test_pagination_stops_when_page_repeats(client):
 def test_pagination_has_a_safety_cap(client):
     client.MAX_PAGES = 3
     client.session.request.side_effect = [
-        fake_response(body=[{'id': n}], links=BROKEN_NEXT) for n in range(3)]
+        fake_response(body=[{'id': n}], links=BROKEN_NEXT) for n in range(4)]
     with pytest.raises(OrganizzeError, match='exceeded 3 pages'):
         client.list_transactions()
+
+
+def test_pagination_exactly_at_the_cap_is_fine(client):
+    client.MAX_PAGES = 3
+    client.session.request.side_effect = [
+        fake_response(body=[{'id': n}], links=BROKEN_NEXT) for n in range(3)] + [fake_response(body=[])]
+    assert len(client.list_transactions()) == 3
+
+
+def test_pagination_stops_on_empty_body(client):
+    client.session.request.side_effect = [
+        fake_response(body=[{'id': 1}], links=BROKEN_NEXT), fake_response(status=204)]
+    assert client.list_transactions() == [{'id': 1}]
 
 
 def test_single_page_when_page_given(client):
@@ -291,3 +335,41 @@ def test_error_without_json_body(client):
     client.session.request.return_value = r
     with pytest.raises(OrganizzeError, match='500: boom'):
         client.list_accounts()
+
+
+# ------------------------------------------------------------- body rules
+def test_update_can_clear_fields_with_none(client):
+    client.update_category(6, parent_id=None)
+    assert last_call(client)[2]['json'] == {'parent_id': None}
+    client.update_transaction(4, notes=None)
+    assert last_call(client)[2]['json'] == {'notes': None}  # scope flags omitted when not given
+    client.update_credit_card(2, name='V')
+    assert last_call(client)[2]['json'] == {'name': 'V'}
+
+
+def test_create_omits_unset_optionals_but_keeps_explicit_fields(client):
+    client.create_account('Itaú', default=None)
+    assert last_call(client)[2]['json'] == {'name': 'Itaú', 'type': 'checking', 'default': None}
+
+
+def test_nested_and_datetime_values_are_serialized(client):
+    when = datetime.datetime(2026, 12, 1, 10, 30, tzinfo=datetime.timezone.utc)
+    client.update_account_connection(7, disconnected_at=when)
+    assert last_call(client)[2]['json'] == {
+        'account_connection': {'disconnected_at': '2026-12-01T10:30:00+00:00'}}
+    client.update_transaction(4, date=datetime.date(2026, 12, 7))
+    assert last_call(client)[2]['json'] == {'date': '2026-12-07'}
+
+
+def test_if_modified_since_is_an_http_date(client):
+    client.list_institutions(if_modified_since=datetime.datetime(2026, 11, 1, 12, 0))
+    assert last_call(client)[2]['headers'] == {'If-Modified-Since': 'Sun, 01 Nov 2026 12:00:00 GMT'}
+    client.list_institutions(if_modified_since=datetime.date(2026, 11, 1))
+    assert last_call(client)[2]['headers'] == {'If-Modified-Since': 'Sun, 01 Nov 2026 00:00:00 GMT'}
+    client.list_institutions(if_modified_since='Sun, 01 Nov 2026 00:00:00 GMT')
+    assert last_call(client)[2]['headers'] == {'If-Modified-Since': 'Sun, 01 Nov 2026 00:00:00 GMT'}
+
+
+def test_periodicity_only_matters_for_series(client):
+    client.create_transaction('Coffee', '2026-12-01', -500, periodicity=None)
+    assert 'recurrence_attributes' not in last_call(client)[2]['json']

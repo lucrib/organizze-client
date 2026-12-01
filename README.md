@@ -45,6 +45,20 @@ client.create_transfer(debit_account_id=from_id, credit_account_id=to_id, amount
 
 API keys can be **read-only**: any write then raises `OrganizzeError` with `status_code == 403`.
 
+### Request bodies and `None`
+
+Optional arguments a method declares (e.g. `category_id=None`) are left out of the request when
+`None`. Values passed as extra keyword fields are sent as given, so `None` becomes JSON `null`
+and **clears** the field:
+
+```python
+client.update_category(cat_id, parent_id=None)   # moves a subcategory to the top level
+client.update_transaction(tx_id, notes=None)     # clears the notes
+```
+
+`datetime.date` values are sent as `YYYY-MM-DD` and `datetime.datetime` as ISO 8601, also inside
+nested objects.
+
 ## Endpoints
 
 | Resource | Methods |
@@ -92,7 +106,7 @@ Method names now follow the official spec. Old names were removed:
 | `get_categories()` | `list_categories()` |
 | `get_users()` | `list_users()` |
 | `get_budgets()` / `get_budgets(year)` / `get_budgets(year, month)` | `list_budgets()` / `list_budgets_by_year(year)` / `list_budgets_by_month(year, month)` |
-| `create_transfer(credit_account_id, debit_account_id, ...)` | `create_transfer(debit_account_id, credit_account_id, ...)`: **source first**, per the spec |
+| `create_transfer(credit_account_id, debit_account_id, ...)` | `create_transfer(debit_account_id=..., credit_account_id=..., amount_cents=..., date=...)`: **keyword-only**, so the direction is always explicit (`debit_account_id` is the source, per the spec) |
 | `client.def_ua` | `client.user_agent` |
 | endpoint constants (`OrganizzeClient.ACCOUNTS`, ...) | removed; use `client.url_for(path)` |
 
