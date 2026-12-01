@@ -12,4 +12,4 @@ setuptools = ">= 40.0"
 requests = ">= 2.22.0"
 
 [requires]
-python_version = ">= 3.9"
+python_version = ">= 3.10"

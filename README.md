@@ -12,7 +12,7 @@ It covers all 49 operations of the official spec.
 pip install git+https://github.com/lucrib/organizze-client
 ```
 
-Requires Python 3.9+.
+Requires Python 3.10+.
 
 ## Usage
 
@@ -103,5 +103,5 @@ pip install . pytest
 python -m pytest tests
 ```
 
-The suite runs on GitHub Actions for Python 3.9 to 3.13. It includes a contract test that
+The suite runs on GitHub Actions for Python 3.10 to 3.14. It includes a contract test that
 checks every one of the 49 spec operations hits the right HTTP method and route.
