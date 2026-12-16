@@ -307,6 +307,82 @@ def test_pagination_stops_on_empty_body(client):
     assert client.list_transactions() == [{'id': 1}]
 
 
+def fake_api(items, page_size, shuffle_ties=False):
+    """Serves ``items`` like the real API: filtered by date, newest first, ``page_size``
+    per page. With ``shuffle_ties`` the order of same-date items changes on every request,
+    as the real API does, so walking pages repeats some items and skips others."""
+    calls = []
+
+    def request(method, url, params=None, **kwargs):
+        calls.append(dict(params))
+        start = params.get('start_date', '0000-00-00')
+        end = params.get('end_date', '9999-99-99')
+        page = params['page']
+        rows = [i for i in items if start <= i['date'] <= end]
+        flip = shuffle_ties and len(calls) % 2 == 0
+        rows.sort(key=lambda i: (i['date'], -i['id'] if flip else i['id']), reverse=True)
+        batch = rows[(page - 1) * page_size:page * page_size]
+        return fake_response(body=batch, links=BROKEN_NEXT)
+    return request, calls
+
+
+def tx(id, date):
+    return {'id': id, 'date': date}
+
+
+def test_naive_paging_of_unstable_pages_loses_items(client):
+    """Documents the API bug the date windows work around."""
+    items = [tx(n, '2026-11-%02d' % (1 + n // 4)) for n in range(12)]  # 4 per day
+    client.session.request.side_effect, _ = fake_api(items, page_size=5, shuffle_ties=True)
+    got = client._list('transactions', {'start_date': '2026-11-01', 'end_date': '2026-11-03'})
+    assert sorted(i['id'] for i in got) != list(range(12))
+
+
+def test_date_range_is_split_until_each_window_fits_in_a_page(client):
+    items = [tx(n, '2026-11-%02d' % (1 + n // 4)) for n in range(40)]  # 4 per day, 10 days
+    client.session.request.side_effect, calls = fake_api(items, page_size=5, shuffle_ties=True)
+    got = client.list_transactions('2026-11-01', '2026-11-10')
+    assert sorted(i['id'] for i in got) == list(range(40))  # nothing repeated or lost
+    assert [i['date'] for i in got] == sorted((i['date'] for i in got), reverse=True)
+    assert all(c['page'] in (1, 2) for c in calls)  # never relies on page 3+
+    assert all(c['start_date'] <= c['end_date'] for c in calls)
+
+
+def test_range_that_fits_costs_two_requests_then_one_once_page_size_is_known(client):
+    items = [tx(n, '2026-11-%02d' % (1 + n)) for n in range(8)]
+    client.session.request.side_effect, calls = fake_api(items, page_size=5)
+    assert len(client.list_transfers('2026-11-01', '2026-11-30')) == 8
+    assert client._page_size == 5
+    calls.clear()
+    assert len(client.list_transfers('2026-11-01', '2026-11-03')) == 3
+    assert len(calls) == 1
+
+
+def test_date_objects_are_accepted_for_windows(client):
+    items = [tx(n, '2026-11-%02d' % (1 + n)) for n in range(8)]
+    client.session.request.side_effect, calls = fake_api(items, page_size=5)
+    got = client.list_transactions(datetime.date(2026, 11, 1), datetime.date(2026, 11, 30))
+    assert len(got) == 8
+    assert {c['start_date'] for c in calls} >= {'2026-11-01'}
+
+
+def test_single_day_over_a_page_falls_back_to_paging_with_warning(client):
+    items = [tx(n, '2026-11-05') for n in range(7)]
+    client.session.request.side_effect, _ = fake_api(items, page_size=5)
+    with pytest.warns(UserWarning, match='more than 5 items on 2026-11-05'):
+        got = client.list_transactions('2026-11-05', '2026-11-05')
+    assert sorted(i['id'] for i in got) == list(range(7))
+
+
+def test_paging_drops_repeated_ids(client):
+    client.session.request.side_effect = [
+        fake_response(body=[{'id': 1}, {'id': 2}], links=BROKEN_NEXT),
+        fake_response(body=[{'id': 2}, {'id': 3}], links=BROKEN_NEXT),
+        fake_response(body=[], links=BROKEN_NEXT),
+    ]
+    assert client.list_occurrences(9) == [{'id': 1}, {'id': 2}, {'id': 3}]
+
+
 def test_single_page_when_page_given(client):
     client.session.request.return_value = fake_response(body=[{'id': 1}], links={'next': {'url': 'x'}})
     assert client.list_transfers(page=1) == [{'id': 1}]

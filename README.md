@@ -84,6 +84,14 @@ default, or a single one with `page=N`. The API's `Link` header is not followed:
 announces a next page and builds a malformed URL when the request has a query string. So the
 client requests `page=1, 2, ...` until an empty page.
 
+Pages are also **not stable**: the API sorts by date with no tiebreak, so items that share a
+date can swap places between page requests, and walking the pages returns some items twice
+while silently skipping others (seen with 13 of 8011 transactions over 17 pages). So when
+`list_transactions` / `list_transfers` get both `start_date` and `end_date`, the client splits
+the range in halves until each window fits in one page (a window that fits is consistent),
+then merges the windows newest first. Every list drops repeated ids. A single day with more
+than one page of items cannot be split; it falls back to plain paging with a warning.
+
 ## Errors
 
 Any error status raises `OrganizzeError` (a subclass of `Exception`) with `status_code`,
