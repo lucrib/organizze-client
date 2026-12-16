@@ -11,7 +11,9 @@ Conventions of the API:
 * Lists of transactions, transfers and occurrences are paginated. Without ``page`` the
   client fetches every page by number (``page=1, 2, ...``) until an empty one. The API's
   ``Link`` header is deliberately not followed: it always announces a next page and its
-  URL is malformed when the request has a query string.
+  URL is malformed when the request has a query string. Pages are not stable (items with
+  the same date may swap between requests), so a transaction or transfer range with both
+  dates is split into windows that fit in a single page, and repeated ids are dropped.
 * Request bodies: optional arguments declared by a method are omitted when ``None``;
   values passed through ``**fields`` are sent as given, so ``field=None`` sends JSON
   ``null`` and clears the field.
@@ -21,6 +23,7 @@ import datetime
 import email.utils
 import itertools
 import os
+import warnings
 from urllib.parse import urljoin
 
 import requests
@@ -56,6 +59,27 @@ def _fmt(value):
     if isinstance(value, (list, tuple)):
         return [_fmt(v) for v in value]
     return value
+
+
+def _as_date(value):
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    return datetime.date.fromisoformat(value)
+
+
+def _unique(items):
+    """Drops repeated items (same ``id``), keeping the first occurrence."""
+    seen, result = set(), []
+    for item in items:
+        key = item.get('id') if isinstance(item, dict) else None
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        result.append(item)
+    return result
 
 
 def _clean(data):
@@ -166,32 +190,61 @@ class OrganizzeClient:
         return r.json()
 
     MAX_PAGES = 500
+    _page_size = None  # learned from the first full page seen
+    _last_links = {}
 
     def _list(self, path, params=None, page=None):
-        """GET a paginated list: one ``page``, or every page.
-
-        The API's ``Link`` header can't be followed as-is: it always carries a
-        ``rel="next"`` (even after the last page) and its URL is malformed when
-        the request has a query string. So pages are requested by number until
-        an empty page, a page without ``rel="next"``, or a repeated page.
-        """
         params = dict(params or {})
         if page is not None:
             params['page'] = page
             return self._request('GET', path, params=params)
         items, previous = [], None
         for number in itertools.count(1):
-            r = self._send('GET', self.url_for(path), params=dict(params, page=number))
-            batch = (r.json() if r.content else None) or []
+            batch = self._page(path, params, number)
             if not batch or batch == previous:
                 break
             if number > self.MAX_PAGES:
                 raise OrganizzeError(f'Pagination of {path} exceeded {self.MAX_PAGES} pages.')
             items.extend(batch)
-            if 'next' not in r.links:
+            if 'next' not in self._last_links:
                 break
             previous = batch
-        return items
+        return _unique(items)
+
+    def _page(self, path, params, number):
+        r = self._send('GET', self.url_for(path), params=dict(params, page=number))
+        self._last_links = r.links
+        return (r.json() if r.content else None) or []
+
+    def _list_dated(self, path, params, page):
+        """Lists a date range so that no request needs a second page.
+
+        The API sorts by date with no tiebreak, so items sharing a date can swap places
+        between page requests: walking pages returns some items twice and silently skips
+        others. A window whose items fit in one page is consistent, so the range is split
+        in halves until every window fits (newer half first, keeping the API's order).
+        """
+        start, end = params.get('start_date'), params.get('end_date')
+        if page is not None or not start or not end:
+            return self._list(path, params, page)
+        return _unique(self._window(path, params, _as_date(start), _as_date(end)))
+
+    def _window(self, path, params, start, end):
+        params = dict(params, start_date=start, end_date=end)
+        first = self._page(path, params, 1)
+        if not first or (self._page_size and len(first) < self._page_size):
+            return first
+        second = self._page(path, params, 2)
+        if not second or second == first:
+            return first
+        self._page_size = max(self._page_size or 0, len(first))
+        if start >= end:  # one day with more than a page: nothing left to split
+            warnings.warn(f'{path} has more than {len(first)} items on {start}; '
+                          'the API may repeat or skip some of them.', stacklevel=4)
+            return self._list(path, params)
+        middle = start + (end - start) // 2
+        return (self._window(path, params, middle + datetime.timedelta(days=1), end)
+                + self._window(path, params, start, middle))
 
     def _get(self, path, params=None):
         return self._request('GET', path, params=params)
@@ -291,7 +344,7 @@ class OrganizzeClient:
     # ========================================================== transactions
     def list_transactions(self, start_date=None, end_date=None, account_id=None, page=None):
         """Defaults to the current month. Follows every page unless ``page`` is given."""
-        return self._list('transactions', dict(start_date=start_date, end_date=end_date,
+        return self._list_dated('transactions', dict(start_date=start_date, end_date=end_date,
                                                account_id=account_id), page)
 
     def get_transaction(self, transaction_id):
@@ -337,7 +390,7 @@ class OrganizzeClient:
     # ============================================================= transfers
     def list_transfers(self, start_date=None, end_date=None, account_id=None, page=None):
         """Defaults to the current month. Follows every page unless ``page`` is given."""
-        return self._list('transfers', dict(start_date=start_date, end_date=end_date,
+        return self._list_dated('transfers', dict(start_date=start_date, end_date=end_date,
                                             account_id=account_id), page)
 
     def get_transfer(self, transfer_id):
